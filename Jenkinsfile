@@ -47,20 +47,43 @@ pipeline {
                     sh '''
                         set -eu
                         set +x
+
                         unset AWS_PROFILE AWS_DEFAULT_PROFILE
+                        unset AWS_SESSION_TOKEN AWS_SECURITY_TOKEN
 
                         export AWS_REGION=ap-southeast-2
                         export AWS_DEFAULT_REGION=ap-southeast-2
+                        export AWS_PAGER=""
                         export TF_IN_AUTOMATION=true
 
                         cd "$WORKSPACE/terraform"
 
-                        terraform init -input=false
-                        terraform validate
+                        echo "Checking Jenkins AWS identity..."
+                        aws sts get-caller-identity
+
+                        echo "Checking Terraform variables..."
+                        grep -E '^[[:space:]]*(aws_region|vpc_id|subnet_id)[[:space:]]*=' "$TF_VARS_FILE"
+
+                        echo "Checking subnet access..."
+                        aws ec2 describe-subnets \
+                            --subnet-ids subnet-0283057115dbf3717 \
+                            --region ap-southeast-2 \
+                            --no-cli-pager
+
+                        echo "Initializing Terraform..."
+                        terraform init -input=false -no-color
+
+                        echo "Validating Terraform..."
+                        terraform validate -no-color
+
+                        echo "Checking AWS infrastructure..."
                         terraform plan \
                             -input=false \
+                            -no-color \
                             -lock-timeout=60s \
                             -var-file="$TF_VARS_FILE"
+
+                        echo "Terraform checks completed successfully"
                     '''
                 }
             }
