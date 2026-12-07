@@ -1,0 +1,20 @@
+# EC2 override for ../docker-compose.yml. On the server both files are used:
+#
+#   docker compose -p taskmanager -f docker-compose.yml -f docker-compose.ec2.yml ...
+#
+# It runs the images Jenkins pushed to Docker Hub; nothing is built on the
+# server. DOCKERHUB_NAMESPACE and IMAGE_TAG are written into .env by Ansible.
+# Requires Docker Compose >= 2.24.4 (for !reset); the playbook checks this.
+
+services:
+  mysql:
+    # t3.micro has 1 GiB RAM: performance_schema alone uses ~400 MB.
+    command: ["--performance-schema=OFF"]
+
+  server:
+    image: ${DOCKERHUB_NAMESPACE:?set DOCKERHUB_NAMESPACE}/taskmanager-server:${IMAGE_TAG:-latest}
+    build: !reset null
+
+  client:
+    image: ${DOCKERHUB_NAMESPACE:?set DOCKERHUB_NAMESPACE}/taskmanager-client:${IMAGE_TAG:-latest}
+    build: !reset null

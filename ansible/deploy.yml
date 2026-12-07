@@ -1,0 +1,287 @@
+# Deploys Task Manager (MySQL + Node API + React/nginx) to the EC2 instance
+# provisioned by Terraform. Run by Jenkins ("AWS: Deploy App (Ansible)"):
+#
+#   ansible-playbook -i "<public-ip>," -u ubuntu --private-key <key> deploy.yml
+#
+# Inputs (environment variables, set by Jenkins):
+#   APP_ENV_FILE         path to the production .env (Jenkins secret file)   required
+#   EC2_PUBLIC_HOST      public IP/DNS users open; used for CLIENT_URL       default: inventory host
+#   DOCKERHUB_NAMESPACE  Docker Hub account with the images                  default: vivushan
+#   IMAGE_TAG            image tag to run                                    default: latest
+#   SEED_DEMO_DATA       "true" loads database/seed.sql (public test
+#                        accounts with a known password!) on first start      default: false
+#
+# Safe to re-run: every step is idempotent. MySQL data lives in the
+# "taskmanager_mysql_data" Docker volume and is kept between deployments.
+
+- name: Deploy Task Manager to EC2
+  hosts: all
+  become: true
+  gather_facts: false
+
+  vars:
+    app_dir: /opt/taskmanager
+    app_port: 8080
+    swap_file: /swapfile
+    swap_size_mb: 1024
+    min_compose_version: "2.24.4"
+    expected_db_name: app_db # database/init.sql runs "USE app_db"
+    required_env_keys: [MYSQL_ROOT_PASSWORD, DB_NAME, DB_USER, DB_PASSWORD, JWT_SECRET]
+    repo_root: "{{ playbook_dir | dirname }}"
+    app_env_file: "{{ lookup('ansible.builtin.env', 'APP_ENV_FILE') }}"
+    public_host: "{{ lookup('ansible.builtin.env', 'EC2_PUBLIC_HOST') | default(inventory_hostname, true) }}"
+    dockerhub_namespace: "{{ lookup('ansible.builtin.env', 'DOCKERHUB_NAMESPACE') | default('vivushan', true) }}"
+    image_tag: "{{ lookup('ansible.builtin.env', 'IMAGE_TAG') | default('latest', true) }}"
+    seed_demo_data: "{{ lookup('ansible.builtin.env', 'SEED_DEMO_DATA') | default('false', true) | bool }}"
+    compose_cmd: docker compose -p taskmanager -f docker-compose.yml -f docker-compose.ec2.yml
+
+  pre_tasks:
+    - name: Check the production .env provided by Jenkins (controller side)
+      ansible.builtin.assert:
+        that:
+          - app_env_file | length > 0
+          - app_env_file is file
+        fail_msg: "APP_ENV_FILE is not set or not a file (Jenkins credential task-manager-ec2-env)."
+        quiet: true
+
+    - name: List the keys set in the production .env (values are not read into the log)
+      ansible.builtin.set_fact:
+        app_env_keys: "{{ lookup('ansible.builtin.file', app_env_file) | regex_findall('(?m)^([A-Z_][A-Z0-9_]*)=\\S') }}"
+        app_env_db_name: "{{ lookup('ansible.builtin.file', app_env_file) | regex_findall('(?m)^DB_NAME=(\\S+)') | first | default('') }}"
+
+    - name: Check required settings
+      ansible.builtin.assert:
+        that:
+          - required_env_keys | difference(app_env_keys) | length == 0
+          - app_env_db_name == expected_db_name
+        fail_msg: >-
+          Production .env must set non-empty {{ required_env_keys | join(', ') }}
+          (missing: {{ required_env_keys | difference(app_env_keys) | join(', ') | default('none', true) }})
+          and DB_NAME={{ expected_db_name }} (found: '{{ app_env_db_name }}').
+        quiet: true
+
+    - name: Wait for SSH on the instance
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Gather facts
+      ansible.builtin.setup:
+        gather_subset: [min]
+
+    - name: Check the operating system
+      ansible.builtin.assert:
+        that: ansible_facts['distribution'] == 'Ubuntu'
+        fail_msg: "This playbook supports Ubuntu only (found {{ ansible_facts['distribution'] }})."
+        quiet: true
+
+    - name: Wait for first-boot setup (cloud-init) to finish, so apt is free
+      ansible.builtin.command: cloud-init status --wait
+      register: cloud_init
+      changed_when: false
+      failed_when: cloud_init.rc not in [0, 2]
+
+  tasks:
+    # ---------- Swap: t3.micro has 1 GiB RAM ----------
+
+    - name: Check for the swap file
+      ansible.builtin.stat:
+        path: "{{ swap_file }}"
+      register: swap_stat
+
+    - name: Create the swap file
+      when: not swap_stat.stat.exists
+      block:
+        - name: Allocate swap file
+          ansible.builtin.command: "fallocate -l {{ swap_size_mb }}M {{ swap_file }}"
+          changed_when: true
+
+        - name: Restrict swap file permissions
+          ansible.builtin.file:
+            path: "{{ swap_file }}"
+            mode: "0600"
+
+        - name: Format swap file
+          ansible.builtin.command: "mkswap {{ swap_file }}"
+          changed_when: true
+
+    - name: Check active swap
+      ansible.builtin.command: swapon --show=NAME --noheadings
+      register: active_swap
+      changed_when: false
+
+    - name: Enable swap
+      ansible.builtin.command: "swapon {{ swap_file }}"
+      when: swap_file not in active_swap.stdout_lines
+      changed_when: true
+
+    - name: Keep swap after reboot
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        line: "{{ swap_file }} none swap sw 0 0"
+        state: present
+
+    # ---------- Docker ----------
+
+    - name: Install Docker Engine and the Compose plugin (Ubuntu packages)
+      ansible.builtin.apt:
+        name: [docker.io, docker-compose-v2]
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Start Docker and enable it at boot
+      ansible.builtin.systemd_service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Read Docker Compose version
+      ansible.builtin.command: docker compose version --short
+      register: compose_version
+      changed_when: false
+
+    - name: Check Docker Compose version
+      ansible.builtin.assert:
+        that: compose_version.stdout | regex_replace('^v', '') is version(min_compose_version, '>=')
+        fail_msg: "Docker Compose {{ compose_version.stdout }} is too old; {{ min_compose_version }}+ is required."
+        quiet: true
+
+    # ---------- Application files ----------
+
+    - name: Create application directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - "{{ app_dir }}"
+        - "{{ app_dir }}/database"
+
+    - name: Copy Compose files
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "{{ app_dir }}/{{ item.dest }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - { src: "{{ repo_root }}/docker-compose.yml", dest: docker-compose.yml }
+        - { src: "{{ playbook_dir }}/docker-compose.ec2.yml", dest: docker-compose.ec2.yml }
+
+    - name: Copy database schema
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/database/init.sql"
+        dest: "{{ app_dir }}/database/init.sql"
+        owner: root
+        group: root
+        mode: "0644"
+
+    # docker-compose.yml always mounts database/seed.sql, so the file must exist.
+    # Seed data is only loaded when the MySQL volume is created for the first time.
+    - name: Copy demo data (SEED_DEMO_DATA=true)
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/database/seed.sql"
+        dest: "{{ app_dir }}/database/seed.sql"
+        owner: root
+        group: root
+        mode: "0644"
+      when: seed_demo_data
+
+    - name: Write an empty seed file (no public test accounts)
+      ansible.builtin.copy:
+        content: "-- Demo data disabled on EC2 (SEED_DEMO_DATA=false).\n"
+        dest: "{{ app_dir }}/database/seed.sql"
+        owner: root
+        group: root
+        mode: "0644"
+      when: not seed_demo_data
+
+    - name: Write the production .env (secret; never logged)
+      ansible.builtin.copy:
+        content: |
+          {{ lookup('ansible.builtin.file', app_env_file) | regex_replace('(?m)^(CLIENT_URL|APP_PORT|DOCKERHUB_NAMESPACE|IMAGE_TAG)=.*$', '') }}
+
+          # ----- Added by Ansible (do not edit on the server) -----
+          CLIENT_URL=http://{{ public_host }}:{{ app_port }}
+          APP_PORT={{ app_port }}
+          DOCKERHUB_NAMESPACE={{ dockerhub_namespace }}
+          IMAGE_TAG={{ image_tag }}
+        dest: "{{ app_dir }}/.env"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    # ---------- Run ----------
+
+    - name: Validate the Compose configuration
+      ansible.builtin.command: "{{ compose_cmd }} config --quiet"
+      args:
+        chdir: "{{ app_dir }}"
+      changed_when: false
+
+    - name: Pull images from Docker Hub ({{ dockerhub_namespace }}, tag {{ image_tag }})
+      ansible.builtin.command: "{{ compose_cmd }} pull --quiet"
+      args:
+        chdir: "{{ app_dir }}"
+      changed_when: false
+
+    - name: Start or update the containers
+      ansible.builtin.command: "{{ compose_cmd }} up -d --no-build --remove-orphans"
+      args:
+        chdir: "{{ app_dir }}"
+      register: compose_up
+      changed_when: >-
+        'Created' in compose_up.stderr or 'Recreated' in compose_up.stderr
+        or 'Started' in compose_up.stderr
+
+    - name: Wait until all containers are healthy
+      block:
+        - name: Check container health (up to 6 minutes; first MySQL start is slow)
+          ansible.builtin.command: "{{ compose_cmd }} ps --all --format {% raw %}'{{.Service}}={{.Health}}'{% endraw %}"
+          args:
+            chdir: "{{ app_dir }}"
+          register: compose_health
+          changed_when: false
+          until: >-
+            compose_health.stdout_lines | length == 3 and
+            compose_health.stdout_lines | select('search', '=healthy$') | list | length == 3
+          retries: 36
+          delay: 10
+
+      rescue:
+        - name: Show container status
+          ansible.builtin.command: "{{ compose_cmd }} ps --all"
+          args:
+            chdir: "{{ app_dir }}"
+          changed_when: false
+          register: failed_ps
+
+        - name: Show recent container logs
+          ansible.builtin.command: "{{ compose_cmd }} logs --tail 40 --no-color"
+          args:
+            chdir: "{{ app_dir }}"
+          changed_when: false
+          register: failed_logs
+
+        - name: Report the failure
+          ansible.builtin.fail:
+            msg: |
+              Containers did not become healthy.
+              {{ failed_ps.stdout }}
+              {{ failed_logs.stdout }}
+
+    - name: Remove unused images (the root disk is only 8 GiB)
+      ansible.builtin.command: docker image prune -f
+      register: prune
+      changed_when: "'Total reclaimed space: 0B' not in prune.stdout"
+
+    - name: Deployment summary
+      ansible.builtin.debug:
+        msg:
+          - "App:        http://{{ public_host }}:{{ app_port }}"
+          - "Images:     {{ dockerhub_namespace }}/taskmanager-{client,server}:{{ image_tag }}"
+          - "Demo data:  {{ 'enabled (change the test passwords!)' if seed_demo_data else 'disabled' }}"
+          - "Containers: {{ compose_health.stdout_lines | join(', ') }}"

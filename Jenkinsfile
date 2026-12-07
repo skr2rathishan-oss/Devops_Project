@@ -2,9 +2,10 @@
 //
 //   Local:  build images, push them to Docker Hub and deploy with Docker
 //           Compose on the Jenkins agent (university lab computer).
-//   AWS:    Phase 1 - provision the "taskmanager-automated" EC2 instance with
-//           Terraform: plan -> manual approval -> apply the saved plan ->
-//           verify. Nothing is deployed to EC2 yet (Phase 2: Ansible).
+//   AWS:    Phase 1 - provision the EC2 instance with Terraform:
+//           plan -> manual approval -> apply the saved plan -> verify.
+//           Phase 2 - deploy the Docker Hub images to that instance with
+//           Ansible and check the public URL (http://<public-ip>:8080).
 //
 // The AWS stages run after the local deployment, so a pending or rejected
 // infrastructure approval never blocks the local deployment.
@@ -48,6 +49,15 @@ pipeline {
         //   i-0916ecf82fe9db042 = taskmanagement-test (manually created, imported)
         //   i-0a4524131d207ffe2 = HB Assistant
         PROTECTED_INSTANCE_IDS = 'i-0916ecf82fe9db042 i-0a4524131d207ffe2'
+
+        // ---------- AWS deployment (Phase 2: Ansible) ----------
+        // Public Docker Hub images that the EC2 instance pulls.
+        DOCKERHUB_NAMESPACE = 'vivushan'
+        IMAGE_TAG = 'latest'
+        EC2_APP_PORT = '8080'
+        // 'true' loads database/seed.sql (test accounts with a PUBLIC password)
+        // the first time MySQL starts on EC2. Keep 'false' on a public server.
+        SEED_DEMO_DATA = 'false'
     }
 
     stages {
@@ -590,6 +600,113 @@ Read the full plan in the 'AWS: Terraform Plan' stage log before approving.
                         '''
                     }
                 }
+            }
+        }
+
+        stage('AWS: Deploy App (Ansible)') {
+            steps {
+                timeout(time: 30, unit: 'MINUTES') {
+                    withCredentials([
+                        // Read-only AWS identity: only used to read the Terraform outputs.
+                        usernamePassword(
+                            credentialsId: 'task-manager-aws',
+                            usernameVariable: 'AWS_ACCESS_KEY_ID',
+                            passwordVariable: 'AWS_SECRET_ACCESS_KEY'
+                        ),
+                        sshUserPrivateKey(
+                            credentialsId: 'task-manager-ec2-ssh',
+                            keyFileVariable: 'EC2_SSH_KEY',
+                            usernameVariable: 'EC2_SSH_USER'
+                        ),
+                        file(
+                            credentialsId: 'task-manager-ec2-env',
+                            variable: 'APP_ENV_FILE'
+                        )
+                    ]) {
+                        sh '''
+                            set -eu
+                            set +x
+
+                            unset AWS_PROFILE AWS_DEFAULT_PROFILE
+                            unset AWS_SESSION_TOKEN AWS_SECURITY_TOKEN
+
+                            # Target comes from Terraform outputs, never hardcoded.
+                            cd "$WORKSPACE/$TF_DIR"
+                            INSTANCE_ID="$(terraform output -raw instance_id)"
+                            EC2_HOST="$(terraform output -raw instance_public_ip)"
+
+                            for PROTECTED in $PROTECTED_INSTANCE_IDS; do
+                                if [ "$INSTANCE_ID" = "$PROTECTED" ]; then
+                                    echo "ERROR: refusing to deploy to protected instance $PROTECTED"
+                                    exit 1
+                                fi
+                            done
+
+                            case "$EC2_HOST" in
+                                ''|*[!0-9.]*)
+                                    echo "ERROR: no valid public IP in Terraform outputs ('$EC2_HOST')."
+                                    echo "Is the instance running? A stopped instance has no public IP."
+                                    exit 1 ;;
+                            esac
+                            echo "Deploying to $INSTANCE_ID at $EC2_HOST"
+                            printf '%s\\n' "$EC2_HOST" > "$WORKSPACE/.ec2-public-ip"
+
+                            ansible-playbook --version | head -1
+
+                            cd "$WORKSPACE/ansible"
+                            export ANSIBLE_CONFIG="$WORKSPACE/ansible/ansible.cfg"
+                            export ANSIBLE_NOCOLOR=1
+                            export EC2_PUBLIC_HOST="$EC2_HOST"
+                            export APP_ENV_FILE DOCKERHUB_NAMESPACE IMAGE_TAG SEED_DEMO_DATA
+
+                            ansible-playbook --syntax-check -i "$EC2_HOST," deploy.yml
+
+                            ansible-playbook \
+                                -i "$EC2_HOST," \
+                                -u "$EC2_SSH_USER" \
+                                --private-key "$EC2_SSH_KEY" \
+                                deploy.yml
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('AWS: Verify Public App') {
+            steps {
+                sh '''
+                    set -eu
+
+                    EC2_HOST="$(cat "$WORKSPACE/.ec2-public-ip")"
+                    APP_URL="http://$EC2_HOST:$EC2_APP_PORT"
+
+                    echo "Checking the frontend at $APP_URL/ ..."
+                    CODE=000
+                    for ATTEMPT in 1 2 3 4 5 6 7 8 9 10 11 12; do
+                        CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$APP_URL/" || true)"
+                        [ "$CODE" = "200" ] && break
+                        echo "  attempt $ATTEMPT: HTTP $CODE, retrying in 5s"
+                        sleep 5
+                    done
+                    if [ "$CODE" != "200" ]; then
+                        echo "ERROR: frontend returned HTTP $CODE (expected 200)"
+                        exit 1
+                    fi
+                    echo "Frontend: HTTP 200"
+
+                    # Without a login the API must answer 401: this proves
+                    # browser -> nginx (client) -> Node API (server) -> auth works.
+                    API_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$APP_URL/api/tasks" || true)"
+                    if [ "$API_CODE" != "401" ]; then
+                        echo "ERROR: $APP_URL/api/tasks returned HTTP $API_CODE (expected 401)"
+                        exit 1
+                    fi
+                    echo "API through nginx: HTTP 401 without login (as expected)"
+
+                    echo "========================================"
+                    echo "Task Manager is live: $APP_URL"
+                    echo "========================================"
+                '''
             }
         }
     }
