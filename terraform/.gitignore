@@ -5,9 +5,12 @@
 *.tfstate
 *.tfstate.*
 
-# Saved plan files
+# Saved plan files and the Jenkins plan metadata written next to them
+# (plans can contain sensitive values)
 *.tfplan
 tfplan
+tfplan.*
+.tfplan-*
 
 # Variable files with real values (keep the example)
 *.tfvars

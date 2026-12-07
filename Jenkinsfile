@@ -1,3 +1,13 @@
+// Task Manager CI/CD pipeline
+//
+//   Local:  build images, push them to Docker Hub and deploy with Docker
+//           Compose on the Jenkins agent (university lab computer).
+//   AWS:    Phase 1 - provision the "taskmanager-automated" EC2 instance with
+//           Terraform: plan -> manual approval -> apply the saved plan ->
+//           verify. Nothing is deployed to EC2 yet (Phase 2: Ansible).
+//
+// The AWS stages run after the local deployment, so a pending or rejected
+// infrastructure approval never blocks the local deployment.
 
 pipeline {
     agent {
@@ -10,8 +20,34 @@ pipeline {
     }
 
     environment {
+        // ---------- Local deployment ----------
         DEPLOY_DIR = '/home/user/taskmanagement/Devops_Project'
         DOCKER_HOST = 'unix:///run/user/1001/docker.sock'
+
+        // ---------- AWS / Terraform ----------
+        TF_DIR = 'terraform'
+        TF_PLAN_FILE = 'automated-ec2.tfplan'
+        TF_BACKEND_KEY = 'task-manager/automated/terraform.tfstate'
+        TF_IN_AUTOMATION = 'true'
+        TF_INPUT = '0'
+        EXPECTED_AWS_ACCOUNT_ID = '741796256799'
+        AWS_REGION = 'ap-southeast-2'
+        AWS_DEFAULT_REGION = 'ap-southeast-2'
+        AWS_PAGER = ''
+
+        // Two AWS identities:
+        //   task-manager-aws       -> IAM user task-manager-jenkins (read-only:
+        //                             init, plan, verify; cannot create anything)
+        //   task-manager-aws-apply -> IAM user task-manager-terraform-apply
+        //                             (used ONLY in the Apply stage, after approval)
+        EXPECTED_PLAN_IAM_USER = 'task-manager-jenkins'
+        EXPECTED_APPLY_IAM_USER = 'task-manager-terraform-apply'
+
+        // EC2 instances this pipeline must never manage. If any of them shows
+        // up in the Terraform state or plan, the build fails (space-separated).
+        //   i-0916ecf82fe9db042 = taskmanagement-test (manually created, imported)
+        //   i-0a4524131d207ffe2 = HB Assistant
+        PROTECTED_INSTANCE_IDS = 'i-0916ecf82fe9db042 i-0a4524131d207ffe2'
     }
 
     stages {
@@ -21,75 +57,9 @@ pipeline {
             }
         }
 
-        stage('Verify Terraform') {
-            steps {
-                sh '''
-                    set -eu
-                    terraform --version
-                    aws --version
-                '''
-            }
-        }
+        // ================= Local Docker deployment =================
 
-        stage('Terraform Init, Validate and Plan') {
-            steps {
-                withCredentials([
-                    usernamePassword(
-                        credentialsId: 'task-manager-aws',
-                        usernameVariable: 'AWS_ACCESS_KEY_ID',
-                        passwordVariable: 'AWS_SECRET_ACCESS_KEY'
-                    ),
-                    file(
-                        credentialsId: 'task-manager-tfvars',
-                        variable: 'TF_VARS_FILE'
-                    )
-                ]) {
-                    sh '''
-                        set -eu
-                        set +x
-
-                        unset AWS_PROFILE AWS_DEFAULT_PROFILE
-                        unset AWS_SESSION_TOKEN AWS_SECURITY_TOKEN
-
-                        export AWS_REGION=ap-southeast-2
-                        export AWS_DEFAULT_REGION=ap-southeast-2
-                        export AWS_PAGER=""
-                        export TF_IN_AUTOMATION=true
-
-                        cd "$WORKSPACE/terraform"
-
-                        echo "Checking Jenkins AWS identity..."
-                        aws sts get-caller-identity
-
-                        echo "Checking Terraform variables..."
-                        grep -E '^[[:space:]]*(aws_region|vpc_id|subnet_id)[[:space:]]*=' "$TF_VARS_FILE"
-
-                        echo "Checking subnet access..."
-                        aws ec2 describe-subnets \
-                            --subnet-ids subnet-0283057115dbf3717 \
-                            --region ap-southeast-2 \
-                            --no-cli-pager
-
-                        echo "Initializing Terraform..."
-                        terraform init -input=false -no-color
-
-                        echo "Validating Terraform..."
-                        terraform validate -no-color
-
-                        echo "Checking AWS infrastructure..."
-                        terraform plan \
-                            -input=false \
-                            -no-color \
-                            -lock-timeout=60s \
-                            -var-file="$TF_VARS_FILE"
-
-                        echo "Terraform checks completed successfully"
-                    '''
-                }
-            }
-        }
-
-        stage('Verify Docker') {
+        stage('Local: Verify Docker') {
             steps {
                 sh '''
                     set -eu
@@ -111,7 +81,7 @@ pipeline {
             }
         }
 
-        stage('Verify Environment') {
+        stage('Local: Verify Environment') {
             steps {
                 sh '''
                     set -eu
@@ -132,7 +102,7 @@ pipeline {
             }
         }
 
-        stage('Sync Deployment Directory') {
+        stage('Local: Sync Deployment Directory') {
             steps {
                 sh '''
                     set -eu
@@ -152,7 +122,7 @@ pipeline {
             }
         }
 
-        stage('Build Docker Images') {
+        stage('Local: Build Docker Images') {
             steps {
                 sh '''
                     set -eu
@@ -168,7 +138,7 @@ pipeline {
             }
         }
 
-        stage('Push Images to Docker Hub') {
+        stage('Local: Push Images to Docker Hub') {
             steps {
                 withCredentials([
                     usernamePassword(
@@ -211,7 +181,7 @@ pipeline {
             }
         }
 
-        stage('Deploy') {
+        stage('Local: Deploy (Docker Compose)') {
             steps {
                 sh '''
                     set -eu
@@ -222,12 +192,12 @@ pipeline {
                         --env-file "$DEPLOY_DIR/.env" \
                         up -d --no-build
 
-                    echo "Deployment completed"
+                    echo "Local deployment completed"
                 '''
             }
         }
 
-        stage('Verify Deployment') {
+        stage('Local: Verify Deployment') {
             steps {
                 sh '''
                     set -eu
@@ -242,15 +212,404 @@ pipeline {
                         --env-file "$DEPLOY_DIR/.env" \
                         ps --status running
 
-                    echo "Deployment verification completed"
+                    echo "Local deployment verification completed"
                 '''
+            }
+        }
+
+        // ============ AWS infrastructure (Phase 1: EC2 provisioning) ============
+
+        stage('AWS: Terraform Init & Validate') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'task-manager-aws',
+                        usernameVariable: 'AWS_ACCESS_KEY_ID',
+                        passwordVariable: 'AWS_SECRET_ACCESS_KEY'
+                    ),
+                    file(
+                        credentialsId: 'task-manager-tfvars',
+                        variable: 'TF_VARS_FILE'
+                    )
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+
+                        unset AWS_PROFILE AWS_DEFAULT_PROFILE
+                        unset AWS_SESSION_TOKEN AWS_SECURITY_TOKEN
+
+                        cd "$WORKSPACE/$TF_DIR"
+
+                        echo "Checking tools..."
+                        terraform version
+                        aws --version
+                        python3 --version
+
+                        echo "Checking AWS account..."
+                        IDENTITY="$(aws sts get-caller-identity --query '[Account,Arn]' --output text)"
+                        set -- $IDENTITY
+                        ACCOUNT_ID="$1"
+                        CALLER_ARN="$2"
+                        if [ "$ACCOUNT_ID" != "$EXPECTED_AWS_ACCOUNT_ID" ]; then
+                            echo "ERROR: credentials belong to account $ACCOUNT_ID, expected $EXPECTED_AWS_ACCOUNT_ID"
+                            exit 1
+                        fi
+                        case "$CALLER_ARN" in
+                            *":user/$EXPECTED_PLAN_IAM_USER") ;;
+                            *) echo "ERROR: plan credential is $CALLER_ARN, expected IAM user $EXPECTED_PLAN_IAM_USER"; exit 1 ;;
+                        esac
+                        echo "AWS account: $ACCOUNT_ID"
+                        echo "AWS caller:  $CALLER_ARN"
+
+                        echo "Checking AWS region..."
+                        TFVARS_REGION="$(sed -n 's/^[[:space:]]*aws_region[[:space:]]*=[[:space:]]*"//p' "$TF_VARS_FILE" | cut -d'"' -f1)"
+                        if [ -n "$TFVARS_REGION" ] && [ "$TFVARS_REGION" != "$AWS_REGION" ]; then
+                            echo "ERROR: tfvars aws_region is $TFVARS_REGION, pipeline region is $AWS_REGION"
+                            exit 1
+                        fi
+                        aws ec2 describe-availability-zones \
+                            --query 'AvailabilityZones[0].RegionName' \
+                            --output text
+                        echo "AWS region:  $AWS_REGION"
+
+                        echo "Terraform variables (non-secret):"
+                        grep -E '^[[:space:]]*(aws_region|vpc_id|subnet_id|ami_id|instance_type|instance_name)[[:space:]]*=' "$TF_VARS_FILE" || true
+
+                        echo "Checking that the separate backend key is configured..."
+                        grep -E '^[[:space:]]*key[[:space:]]*=' backend.tf | grep -Fq "$TF_BACKEND_KEY" || {
+                            echo "ERROR: backend.tf does not use $TF_BACKEND_KEY - refusing to touch any other state"
+                            exit 1
+                        }
+
+                        echo "Initializing Terraform (separate S3 backend, no state migration)..."
+                        terraform init -input=false -no-color -reconfigure
+
+                        echo "Checking Terraform formatting..."
+                        terraform fmt -check -recursive -diff -no-color
+
+                        echo "Validating Terraform..."
+                        terraform validate -no-color
+
+                        echo "Terraform init and validation completed"
+                    '''
+                }
+            }
+        }
+
+        stage('AWS: Terraform Plan') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'task-manager-aws',
+                        usernameVariable: 'AWS_ACCESS_KEY_ID',
+                        passwordVariable: 'AWS_SECRET_ACCESS_KEY'
+                    ),
+                    file(
+                        credentialsId: 'task-manager-tfvars',
+                        variable: 'TF_VARS_FILE'
+                    )
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+
+                        unset AWS_PROFILE AWS_DEFAULT_PROFILE
+                        unset AWS_SESSION_TOKEN AWS_SECURITY_TOKEN
+
+                        cd "$WORKSPACE/$TF_DIR"
+
+                        # The saved plan can contain sensitive values:
+                        # owner-only permissions, never archived, deleted in post.
+                        umask 077
+                        rm -f "$TF_PLAN_FILE" .tfplan-*
+
+                        echo "Creating saved Terraform plan..."
+                        set +e
+                        terraform plan \
+                            -input=false \
+                            -no-color \
+                            -lock-timeout=120s \
+                            -detailed-exitcode \
+                            -var-file="$TF_VARS_FILE" \
+                            -out="$TF_PLAN_FILE"
+                        PLAN_RC=$?
+                        set -e
+
+                        case "$PLAN_RC" in
+                            0) PLAN_STATUS=no-changes ;;
+                            2) PLAN_STATUS=changes ;;
+                            *) echo "ERROR: terraform plan failed (exit code $PLAN_RC)"; exit 1 ;;
+                        esac
+
+                        echo "Checking the plan for destroy/replace and protected resources..."
+                        terraform show -json "$TF_PLAN_FILE" |
+                            python3 scripts/check_plan.py \
+                                --allowed-types aws_instance \
+                                --protected-ids "$PROTECTED_INSTANCE_IDS" \
+                                --max-creates 1 \
+                                --summary-file .tfplan-summary.txt \
+                                --status-file .tfplan-status \
+                                --create-names-file .tfplan-create-names
+
+                        GUARD_STATUS="$(cat .tfplan-status)"
+                        if [ "$GUARD_STATUS" != "$PLAN_STATUS" ]; then
+                            echo "ERROR: plan exit code says '$PLAN_STATUS' but the plan JSON says '$GUARD_STATUS'"
+                            exit 1
+                        fi
+
+                        echo "Checking AWS for instances that would be duplicated..."
+                        while IFS= read -r NAME; do
+                            [ -n "$NAME" ] || continue
+                            EXISTING="$(aws ec2 describe-instances \
+                                --filters "Name=tag:Name,Values=$NAME" \
+                                          "Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped" \
+                                --query 'Reservations[].Instances[].InstanceId' \
+                                --output text)"
+                            if [ -n "$EXISTING" ] && [ "$EXISTING" != "None" ]; then
+                                echo "ERROR: the plan creates an instance named '$NAME', but AWS already has: $EXISTING"
+                                echo "The Terraform state may be missing or the name is already in use."
+                                echo "Refusing to create a duplicate. See terraform/README.md (Troubleshooting)."
+                                exit 1
+                            fi
+                            echo "No existing instance named '$NAME'."
+                        done < .tfplan-create-names
+
+                        sha256sum "$TF_PLAN_FILE" | cut -d' ' -f1 > .tfplan-sha256
+                        echo "Saved plan: $TF_PLAN_FILE (sha256 $(cat .tfplan-sha256))"
+                    '''
+                }
+
+                script {
+                    env.TF_PLAN_STATUS = readFile("${env.TF_DIR}/.tfplan-status").trim()
+                    env.TF_PLAN_SHA256 = readFile("${env.TF_DIR}/.tfplan-sha256").trim()
+
+                    if (!(env.TF_PLAN_STATUS in ['changes', 'no-changes'])) {
+                        error("Unexpected plan status '${env.TF_PLAN_STATUS}'")
+                    }
+
+                    if (env.TF_PLAN_STATUS == 'no-changes') {
+                        echo 'No infrastructure changes required. Approval and apply will be skipped.'
+                    } else {
+                        echo 'Infrastructure changes required. Waiting for manual approval next.'
+                    }
+                }
+            }
+        }
+
+        stage('AWS: Approve Infrastructure Changes') {
+            when {
+                environment name: 'TF_PLAN_STATUS', value: 'changes'
+            }
+            steps {
+                script {
+                    def summary = readFile("${env.TF_DIR}/.tfplan-summary.txt").trim()
+                    def result
+
+                    // No answer within 30 minutes aborts the build; nothing is applied.
+                    timeout(time: 30, unit: 'MINUTES') {
+                        result = input(
+                            id: 'ApproveTerraformApply',
+                            message: """Approve these AWS infrastructure changes?
+
+AWS account : ${env.EXPECTED_AWS_ACCOUNT_ID}
+Region      : ${env.AWS_REGION}
+State key   : ${env.TF_BACKEND_KEY}
+Plan SHA-256: ${env.TF_PLAN_SHA256}
+
+Planned changes:
+${summary}
+
+Read the full plan in the 'AWS: Terraform Plan' stage log before approving.
+'Approve and apply' applies exactly this saved plan (billable AWS resources).
+'Abort' cancels the build; nothing is changed.""",
+                            ok: 'Approve and apply',
+                            submitterParameter: 'APPROVED_BY'
+                            // Optional: restrict who may approve, e.g.
+                            // submitter: 'your-jenkins-user-id'
+                        )
+                    }
+
+                    def approver = (result instanceof Map) ? result['APPROVED_BY'] : result
+                    if (!approver) {
+                        error('Approval was not recorded; refusing to apply.')
+                    }
+                    env.TF_APPROVED_BY = approver.toString()
+                    echo "Terraform plan approved by ${env.TF_APPROVED_BY}"
+                }
+            }
+        }
+
+        stage('AWS: Terraform Apply') {
+            when {
+                environment name: 'TF_PLAN_STATUS', value: 'changes'
+            }
+            steps {
+                script {
+                    if (!env.TF_APPROVED_BY?.trim()) {
+                        error('No recorded approval for this plan; refusing to apply.')
+                    }
+                }
+
+                // Apply-only identity: loaded only here, after approval.
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'task-manager-aws-apply',
+                        usernameVariable: 'AWS_ACCESS_KEY_ID',
+                        passwordVariable: 'AWS_SECRET_ACCESS_KEY'
+                    )
+                ]) {
+                    sh '''
+                        set -eu
+                        set +x
+
+                        unset AWS_PROFILE AWS_DEFAULT_PROFILE
+                        unset AWS_SESSION_TOKEN AWS_SECURITY_TOKEN
+
+                        cd "$WORKSPACE/$TF_DIR"
+
+                        echo "Checking apply credential..."
+                        IDENTITY="$(aws sts get-caller-identity --query '[Account,Arn]' --output text)"
+                        set -- $IDENTITY
+                        if [ "$1" != "$EXPECTED_AWS_ACCOUNT_ID" ]; then
+                            echo "ERROR: apply credential belongs to account $1, expected $EXPECTED_AWS_ACCOUNT_ID"
+                            exit 1
+                        fi
+                        case "$2" in
+                            *":user/$EXPECTED_APPLY_IAM_USER") echo "Apply identity: $2" ;;
+                            *) echo "ERROR: apply credential is $2, expected IAM user $EXPECTED_APPLY_IAM_USER"; exit 1 ;;
+                        esac
+
+                        test -f "$TF_PLAN_FILE" || {
+                            echo "ERROR: saved plan $TF_PLAN_FILE not found"
+                            exit 1
+                        }
+
+                        ACTUAL_SHA="$(sha256sum "$TF_PLAN_FILE" | cut -d' ' -f1)"
+                        if [ "$ACTUAL_SHA" != "$TF_PLAN_SHA256" ]; then
+                            echo "ERROR: saved plan changed after approval (sha256 mismatch)"
+                            exit 1
+                        fi
+
+                        echo "Applying the approved saved plan (approved by $TF_APPROVED_BY)..."
+                        # Applying a saved plan never re-plans and never prompts.
+                        # If the state changed since planning, Terraform rejects
+                        # the plan as stale and nothing is applied.
+                        terraform apply \
+                            -input=false \
+                            -no-color \
+                            -lock-timeout=300s \
+                            "$TF_PLAN_FILE"
+
+                        rm -f "$TF_PLAN_FILE"
+
+                        echo "Provisioned EC2 instance:"
+                        echo "  Instance ID: $(terraform output -raw instance_id)"
+                        echo "  Public IP:   $(terraform output -raw instance_public_ip)"
+                    '''
+                }
+            }
+        }
+
+        stage('AWS: Verify EC2 Instance') {
+            steps {
+                timeout(time: 20, unit: 'MINUTES') {
+                    withCredentials([
+                        usernamePassword(
+                            credentialsId: 'task-manager-aws',
+                            usernameVariable: 'AWS_ACCESS_KEY_ID',
+                            passwordVariable: 'AWS_SECRET_ACCESS_KEY'
+                        )
+                    ]) {
+                        sh '''
+                            set -eu
+                            set +x
+
+                            unset AWS_PROFILE AWS_DEFAULT_PROFILE
+                            unset AWS_SESSION_TOKEN AWS_SECURITY_TOKEN
+
+                            cd "$WORKSPACE/$TF_DIR"
+
+                            # The instance is identified from Terraform outputs, never hardcoded.
+                            INSTANCE_ID="$(terraform output -raw instance_id)"
+                            EXPECTED_NAME="$(terraform output -raw instance_name)"
+
+                            case "$INSTANCE_ID" in
+                                i-*) ;;
+                                *) echo "ERROR: invalid instance ID from Terraform output: '$INSTANCE_ID'"; exit 1 ;;
+                            esac
+
+                            for PROTECTED in $PROTECTED_INSTANCE_IDS; do
+                                if [ "$INSTANCE_ID" = "$PROTECTED" ]; then
+                                    echo "ERROR: Terraform output points at protected instance $PROTECTED"
+                                    exit 1
+                                fi
+                            done
+
+                            echo "Checking that $INSTANCE_ID exists..."
+                            ACTUAL_NAME="$(aws ec2 describe-instances \
+                                --instance-ids "$INSTANCE_ID" \
+                                --query "Reservations[0].Instances[0].Tags[?Key=='Name'].Value | [0]" \
+                                --output text)"
+                            if [ "$ACTUAL_NAME" != "$EXPECTED_NAME" ]; then
+                                echo "ERROR: instance Name tag is '$ACTUAL_NAME', expected '$EXPECTED_NAME'"
+                                exit 1
+                            fi
+
+                            STATE="$(aws ec2 describe-instances \
+                                --instance-ids "$INSTANCE_ID" \
+                                --query 'Reservations[0].Instances[0].State.Name' \
+                                --output text)"
+                            echo "Current state: $STATE"
+
+                            if [ "$TF_PLAN_STATUS" = "changes" ]; then
+                                echo "Waiting for the instance to reach 'running'..."
+                                aws ec2 wait instance-running --instance-ids "$INSTANCE_ID"
+
+                                echo "Waiting for instance and system status checks (usually 2-5 minutes)..."
+                                aws ec2 wait instance-status-ok --instance-ids "$INSTANCE_ID"
+                                aws ec2 wait system-status-ok --instance-ids "$INSTANCE_ID"
+                                echo "Status checks passed."
+                            elif [ "$STATE" != "running" ]; then
+                                echo "WARNING: no infrastructure changes in this build and the instance is '$STATE'."
+                                echo "This pipeline does not start or stop instances."
+                            fi
+
+                            aws ec2 describe-instances \
+                                --instance-ids "$INSTANCE_ID" \
+                                --query "Reservations[0].Instances[0].{InstanceId:InstanceId,State:State.Name,Type:InstanceType,PublicIp:PublicIpAddress,PrivateIp:PrivateIpAddress,AZ:Placement.AvailabilityZone}" \
+                                --output table
+
+                            aws ec2 describe-instance-status \
+                                --include-all-instances \
+                                --instance-ids "$INSTANCE_ID" \
+                                --query "InstanceStatuses[0].{State:InstanceState.Name,InstanceCheck:InstanceStatus.Status,SystemCheck:SystemStatus.Status}" \
+                                --output table
+
+                            echo "EC2 verification completed: $INSTANCE_ID ($EXPECTED_NAME)"
+                        '''
+                    }
+                }
             }
         }
     }
 
     post {
+        always {
+            // Never leave a saved plan (may contain sensitive values) in the workspace.
+            sh(
+                label: 'Remove saved Terraform plan',
+                script: 'rm -f "$WORKSPACE/$TF_DIR/"*.tfplan "$WORKSPACE/$TF_DIR/".tfplan-*',
+                returnStatus: true
+            )
+        }
+
         success {
             echo 'Task Manager CI/CD pipeline completed successfully!'
+        }
+
+        aborted {
+            echo 'Pipeline aborted. If it stopped at the approval step (rejected or timed out), no AWS changes were applied.'
         }
 
         failure {

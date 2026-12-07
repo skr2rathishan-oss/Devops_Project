@@ -1,0 +1,135 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadEC2Infrastructure",
+      "Effect": "Allow",
+      "Action": "ec2:Describe*",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "ap-southeast-2"
+        }
+      }
+    },
+    {
+      "Sid": "ListTerraformBucket",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket",
+        "s3:GetBucketLocation"
+      ],
+      "Resource": "arn:aws:s3:::task-manager-terraform-state-741796256799"
+    },
+    {
+      "Sid": "ManageAutomatedState",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject"
+      ],
+      "Resource": "arn:aws:s3:::task-manager-terraform-state-741796256799/task-manager/automated/terraform.tfstate"
+    },
+    {
+      "Sid": "ManageAutomatedStateLock",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:DeleteObject"
+      ],
+      "Resource": "arn:aws:s3:::task-manager-terraform-state-741796256799/task-manager/automated/terraform.tfstate.tflock"
+    },
+    {
+      "Sid": "RunInstancesOnlyTaggedT3MicroWithImdsv2",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:ap-southeast-2:741796256799:instance/*",
+      "Condition": {
+        "StringEquals": {
+          "ec2:InstanceType": "t3.micro",
+          "ec2:MetadataHttpTokens": "required",
+          "aws:RequestTag/ManagedBy": "terraform",
+          "aws:RequestTag/Project": "task-manager"
+        }
+      }
+    },
+    {
+      "Sid": "RunInstancesRootVolume",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:ap-southeast-2:741796256799:volume/*",
+      "Condition": {
+        "StringEquals": {
+          "ec2:VolumeType": "gp3"
+        },
+        "NumericLessThanEquals": {
+          "ec2:VolumeSize": "30"
+        }
+      }
+    },
+    {
+      "Sid": "RunInstancesUseExistingNetworkKeyAndAmi",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": [
+        "arn:aws:ec2:ap-southeast-2:741796256799:network-interface/*",
+        "arn:aws:ec2:ap-southeast-2:741796256799:subnet/subnet-0283057115dbf3717",
+        "arn:aws:ec2:ap-southeast-2:741796256799:security-group/sg-093a130a2af2c8121",
+        "arn:aws:ec2:ap-southeast-2:741796256799:key-pair/taskmanagement",
+        "arn:aws:ec2:ap-southeast-2::image/ami-0331e43da0c1f186e"
+      ]
+    },
+    {
+      "Sid": "TagResourcesOnlyAtLaunch",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": [
+        "arn:aws:ec2:ap-southeast-2:741796256799:instance/*",
+        "arn:aws:ec2:ap-southeast-2:741796256799:volume/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "ec2:CreateAction": "RunInstances"
+        }
+      }
+    },
+    {
+      "Sid": "UpdateTagsOnlyOnTerraformManagedResources",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:CreateTags",
+        "ec2:DeleteTags"
+      ],
+      "Resource": [
+        "arn:aws:ec2:ap-southeast-2:741796256799:instance/*",
+        "arn:aws:ec2:ap-southeast-2:741796256799:volume/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/ManagedBy": "terraform",
+          "aws:ResourceTag/Project": "task-manager"
+        }
+      }
+    },
+    {
+      "Sid": "ProtectOriginalImportedState",
+      "Effect": "Deny",
+      "Action": [
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion"
+      ],
+      "Resource": "arn:aws:s3:::task-manager-terraform-state-741796256799/task-manager/terraform.tfstate"
+    },
+    {
+      "Sid": "NeverTouchProtectedInstances",
+      "Effect": "Deny",
+      "Action": "ec2:*",
+      "Resource": [
+        "arn:aws:ec2:ap-southeast-2:741796256799:instance/i-0916ecf82fe9db042",
+        "arn:aws:ec2:ap-southeast-2:741796256799:instance/i-0a4524131d207ffe2"
+      ]
+    }
+  ]
+}

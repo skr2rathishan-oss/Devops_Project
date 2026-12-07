@@ -1,28 +1,36 @@
-# Copy this file to terraform.tfvars and fill in the values of your
-# EXISTING EC2 instance (EC2 console -> Instances -> select the instance).
+# Copy this file to terraform.tfvars and fill in real values.
 #
 #   cp terraform.tfvars.example terraform.tfvars
 #
 # terraform.tfvars is ignored by Git. Never put AWS access keys in it:
-# credentials come from `aws login --profile <aws_profile>`.
+# locally, credentials come from `aws login --profile <aws_profile>`;
+# in Jenkins, from the "task-manager-aws" credential. Jenkins reads this
+# file from the secret file credential "task-manager-tfvars".
+#
+# These values describe the NEW instance Terraform creates. The existing
+# networking, security group and key pair are reused (looked up, not managed).
 
-aws_profile = "task-manager"
-aws_region  = "ap-southeast-2"
+aws_profile    = "task-manager"
+aws_region     = "ap-southeast-2"
+aws_account_id = "741796256799"
 
-# Existing networking
+# Existing networking (reused)
 vpc_id             = "vpc-xxxxxxxxxxxxxxxxx"
 subnet_id          = "subnet-xxxxxxxxxxxxxxxxx"
 security_group_ids = ["sg-xxxxxxxxxxxxxxxxx"]
 
-# Existing instance
-ami_id        = "ami-xxxxxxxxxxxxxxxxx"
-instance_type = "t3.micro"
-key_name      = "your-key-pair-name"
-instance_name = "your-instance-name-tag"
+# New instance
+ami_id                      = "ami-xxxxxxxxxxxxxxxxx"
+instance_type               = "t3.micro"
+key_name                    = "your-existing-key-pair-name"
+instance_name               = "taskmanager-automated"
+associate_public_ip_address = true
+require_imdsv2              = true
 
-# Root volume (defaults shown; change only if your disk differs)
-root_volume_size       = 8
+# Root volume. Review before the first apply: changing `encrypted` later
+# replaces the instance (blocked by prevent_destroy).
+root_volume_size       = 20
 root_volume_type       = "gp3"
 root_volume_iops       = 3000
 root_volume_throughput = 125
-root_volume_encrypted  = false
+root_volume_encrypted  = true
