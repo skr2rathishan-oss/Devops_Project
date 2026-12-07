@@ -42,7 +42,7 @@ export default function AuthLayout() {
           </p>
 
           <h2>
-            Work as a team.
+            Work with me.
             <br />
             Achieve more.
           </h2>
